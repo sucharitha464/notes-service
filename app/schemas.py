@@ -1,5 +1,5 @@
 """Request validation models. Unknown fields are rejected so typos fail loudly."""
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_TAGS = 20
 
@@ -62,6 +62,14 @@ class UpdateNote(Strict):
     @classmethod
     def normalize_tags(cls, v):
         return _normalize_tags(v)
+
+    @model_validator(mode="after")
+    def reject_explicit_nulls(self):
+        # Omitted means "leave unchanged"; an explicit null is a client bug.
+        for field in ("title", "body", "tags"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"'{field}' cannot be null; omit it to leave it unchanged")
+        return self
 
 
 class ListNotesQuery(Strict):

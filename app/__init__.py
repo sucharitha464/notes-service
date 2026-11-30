@@ -19,10 +19,11 @@ def create_app(config: dict | None = None) -> Flask:
     app.teardown_appcontext(close_db)
     register_error_handlers(app)
 
-    from .routes import teams, users
+    from .routes import notes, teams, users
 
     app.register_blueprint(users.bp)
     app.register_blueprint(teams.bp)
+    app.register_blueprint(notes.bp)
 
     @app.get("/health")
     def health():
