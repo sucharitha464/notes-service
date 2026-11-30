@@ -1,10 +1,13 @@
+import base64
+import binascii
+
 from flask import Blueprint, request
 
 from ..access import VISIBLE_NOTES_SQL, require_author, require_member
 from ..auth import current_user_id, require_auth
 from ..db import get_db, transaction, utcnow
-from ..errors import Conflict, NotFound
-from ..schemas import CreateNote, UpdateNote
+from ..errors import ApiError, Conflict, NotFound
+from ..schemas import CreateNote, ListNotesQuery, UpdateNote
 
 bp = Blueprint("notes", __name__)
 
@@ -69,14 +72,70 @@ def create_note():
     return _serialize([row])[0], 201, {"Location": f"/notes/{row['id']}"}
 
 
+def _encode_cursor(note_id: int) -> str:
+    return base64.urlsafe_b64encode(f"id:{note_id}".encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> int:
+    """Cursors are opaque to clients so the pagination key can change later."""
+    try:
+        kind, _, value = base64.urlsafe_b64decode(cursor.encode()).decode().partition(":")
+        if kind != "id":
+            raise ValueError
+        return int(value)
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        raise ApiError("Invalid cursor") from None
+
+
+def _fts_query(text: str) -> str | None:
+    """Turn free text into a safe FTS5 query: every word must match, as a
+    prefix. Quoting each term means user input can't inject FTS syntax
+    (AND/OR/NEAR, stray quotes, column filters) or cause a syntax error."""
+    terms = [t.replace('"', '""') for t in text.split()]
+    return " ".join(f'"{t}"*' for t in terms) or None
+
+
 @bp.get("/notes")
 @require_auth
 def list_notes():
+    """List visible notes, newest first, with optional filters.
+
+    Query params: team_id, private=true, tag, q (full-text), limit, cursor.
+    Pagination is keyset-based on id, so pages stay stable while notes are
+    being added (no skipped or duplicated rows, unlike OFFSET).
+    """
+    query = ListNotesQuery.model_validate(request.args.to_dict())
+    uid = current_user_id()
+    where = [f"({VISIBLE_NOTES_SQL})"]
+    params: dict = {"uid": uid, "limit": query.limit + 1}
+
+    if query.team_id is not None:
+        require_member(uid, query.team_id)
+        where.append("n.team_id = :team_id")
+        params["team_id"] = query.team_id
+    if query.private:
+        where.append("n.team_id IS NULL")
+    if query.tag:
+        where.append("EXISTS (SELECT 1 FROM note_tags t WHERE t.note_id = n.id AND t.tag = :tag)")
+        params["tag"] = query.tag.strip().lower()
+    if query.q and (fts := _fts_query(query.q)):
+        where.append("n.id IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH :fts)")
+        params["fts"] = fts
+    if query.cursor:
+        where.append("n.id < :after")
+        params["after"] = _decode_cursor(query.cursor)
+
     rows = get_db().execute(
-        f"SELECT n.* FROM notes n WHERE {VISIBLE_NOTES_SQL} ORDER BY n.id DESC",
-        {"uid": current_user_id()},
+        f"SELECT n.* FROM notes n WHERE {' AND '.join(where)} ORDER BY n.id DESC LIMIT :limit",
+        params,
     ).fetchall()
-    return {"items": _serialize(rows)}
+
+    has_more = len(rows) > query.limit
+    rows = rows[: query.limit]
+    return {
+        "items": _serialize(rows),
+        "next_cursor": _encode_cursor(rows[-1]["id"]) if has_more else None,
+    }
 
 
 @bp.get("/notes/<int:note_id>")

@@ -114,3 +114,79 @@ def test_only_author_can_delete(alice, bob, team):
     assert bob.delete(f"/notes/{note['id']}").status_code == 403
     assert alice.delete(f"/notes/{note['id']}").status_code == 204
     assert alice.get(f"/notes/{note['id']}").status_code == 404
+
+
+# --- list: filters, search, pagination -----------------------------------
+
+def ids(resp):
+    assert resp.status_code == 200, resp.get_json()
+    return [n["id"] for n in resp.get_json()["items"]]
+
+
+def test_list_filters(alice, team):
+    private = create(alice, title="mine")
+    shared = create(alice, title="ours", team_id=team, tags=["Roadmap"])
+    assert ids(alice.get("/notes")) == [shared["id"], private["id"]]
+    assert ids(alice.get(f"/notes?team_id={team}")) == [shared["id"]]
+    assert ids(alice.get("/notes?private=true")) == [private["id"]]
+    assert ids(alice.get("/notes?tag=ROADMAP")) == [shared["id"]]
+
+
+def test_filter_by_team_you_are_not_in(team, mallory):
+    assert mallory.get(f"/notes?team_id={team}").status_code == 404
+
+
+def test_full_text_search(alice, bob, team):
+    a = create(alice, title="Quarterly planning", body="budget review")
+    b = create(alice, title="Standup", body="Discussed the BUDGET", team_id=team)
+    create(alice, title="Lunch", body="tacos")
+    assert ids(alice.get("/notes?q=budget")) == [b["id"], a["id"]]
+    assert ids(alice.get("/notes?q=plan")) == [a["id"]]            # prefix match
+    assert ids(alice.get("/notes?q=budget review")) == [a["id"]]   # all terms must match
+    assert ids(bob.get("/notes?q=budget")) == [b["id"]]            # search respects visibility
+
+
+def test_search_reflects_updates_and_deletes(alice):
+    note = create(alice, title="alpha")
+    alice.patch(f"/notes/{note['id']}", json={"version": 1, "title": "beta"})
+    assert ids(alice.get("/notes?q=alpha")) == []
+    assert ids(alice.get("/notes?q=beta")) == [note["id"]]
+    alice.delete(f"/notes/{note['id']}")
+    assert ids(alice.get("/notes?q=beta")) == []
+
+
+@pytest.mark.parametrize("q", ['"', "AND", "a OR", "title:x", "NEAR(", "*", "'; DROP TABLE notes;--"])
+def test_search_input_cannot_break_query(alice, q):
+    create(alice, title="safe")
+    assert alice.get("/notes", query_string={"q": q}).status_code == 200
+
+
+def test_cursor_pagination(alice):
+    created = [create(alice, title=f"n{i}")["id"] for i in range(5)]
+    expected = list(reversed(created))
+    seen, cursor = [], None
+    while True:
+        qs = {"limit": 2, **({"cursor": cursor} if cursor else {})}
+        body = alice.get("/notes", query_string=qs).get_json()
+        seen += [n["id"] for n in body["items"]]
+        cursor = body["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == expected
+
+
+def test_pagination_stable_when_notes_added(alice):
+    for i in range(3):
+        create(alice, title=f"n{i}")
+    first = alice.get("/notes?limit=2").get_json()
+    create(alice, title="new")  # inserted between page fetches
+    second = alice.get("/notes", query_string={"limit": 2, "cursor": first["next_cursor"]}).get_json()
+    all_ids = [n["id"] for n in first["items"] + second["items"]]
+    assert len(all_ids) == len(set(all_ids)) == 3
+
+
+def test_bad_list_params(alice):
+    assert alice.get("/notes?limit=0").status_code == 422
+    assert alice.get("/notes?limit=1000").status_code == 422
+    assert alice.get("/notes?cursor=garbage!!").status_code == 400
+    assert alice.get("/notes?bogus=1").status_code == 422
