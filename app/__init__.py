@@ -10,7 +10,6 @@ def create_app(config: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.config.update(
         DATABASE=os.environ.get("NOTES_DB", "notes.db"),
-        JSON_SORT_KEYS=False,
     )
     if config:
         app.config.update(config)
